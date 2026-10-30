@@ -1,0 +1,5 @@
+{
+  "name": "Server Disclosure (Go)",
+  "command": ["./plugin"],
+  "description": "Flags Server-header version disclosure and dumps response headers on demand. Run 'go build -o plugin .' first."
+}

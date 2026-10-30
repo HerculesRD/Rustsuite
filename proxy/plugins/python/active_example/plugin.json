@@ -1,0 +1,5 @@
+{
+  "name": "Header Injector (Python, active)",
+  "command": ["python3", "main.py"],
+  "description": "Active plugin: injects an X-RustSuite header into every outbound request and can block requests to /admin."
+}

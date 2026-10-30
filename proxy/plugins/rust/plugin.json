@@ -1,0 +1,5 @@
+{
+  "name": "AWS Key Scanner (Rust)",
+  "command": ["./target/release/plugin"],
+  "description": "Flags AWS access key ids in responses and reports response size on demand. Run 'cargo build --release' first."
+}

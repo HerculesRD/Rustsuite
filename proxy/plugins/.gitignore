@@ -1,0 +1,16 @@
+# Build artifacts from the example plugins
+target/
+go/example/plugin
+rust/target/
+__pycache__/
+*.pyc
+
+# Our bundled plugins — NOT published to the public repo (kept private / commercial).
+# The plugin framework (SDKs, PROTOCOL.md, GUIDE.md and the trivial examples) IS published,
+# so others can still write their own plugins.
+python/authorize/
+python/bypass_403/
+python/collaborator_everywhere/
+python/metadata_foca/
+python/param_miner/
+python/request_smuggler/

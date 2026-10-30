@@ -1,0 +1,5 @@
+{
+  "name": "Security Headers (Python)",
+  "command": ["python3", "main.py"],
+  "description": "Passively flags missing security headers, mines emails, and offers a 'duplicate to Repeater' action."
+}

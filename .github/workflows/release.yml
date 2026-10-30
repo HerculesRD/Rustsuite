@@ -1,0 +1,103 @@
+name: release
+
+# Builds the per-platform binaries on every version tag, signs each with minisign, and publishes
+# them (plus their .minisig signatures and a SHA256SUMS file) as a GitHub Release. The in-app
+# self-updater (Help → Check for updates) consumes exactly these assets and verifies the signature
+# against the public key baked into the binary before installing.
+#
+# Required repository secret:
+#   MINISIGN_SECRET_KEY  — the full contents of a PASSWORDLESS minisign secret key
+#                          (generate with `minisign -W -G`; keep the private key only here).
+# See RELEASING.md.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-13
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux GUI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked -p proxy --target ${{ matrix.target }}
+
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir dist
+          cp "target/${{ matrix.target }}/release/proxy" rustsuite
+          tar czf "dist/rustsuite-${{ matrix.target }}.tar.gz" rustsuite
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          mkdir dist
+          Copy-Item "target/${{ matrix.target }}/release/proxy.exe" rustsuite.exe
+          Compress-Archive -Path rustsuite.exe -DestinationPath "dist/rustsuite-${{ matrix.target }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+
+  release:
+    name: sign & publish
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Sign assets and build checksums
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y minisign
+          mkdir release
+          find artifacts -type f -exec cp {} release/ \;
+          printf '%s' "$MINISIGN_SECRET_KEY" > minisign.key
+          cd release
+          for f in *; do
+            # -H prehashes (recommended for large files); the in-app verifier accepts it.
+            minisign -S -H -s ../minisign.key -m "$f"
+          done
+          sha256sum * > SHA256SUMS
+          cd ..
+          rm -f minisign.key
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          generate_release_notes: true
