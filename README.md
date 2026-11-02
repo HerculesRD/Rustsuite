@@ -3,8 +3,7 @@
 An intercepting HTTP(S) proxy and web-security testing toolkit written in Rust (egui/eframe) —
 a Burp-Suite-style workbench: live interception, history, scope, a recon "Miner", issue tracking,
 a repeater/fuzzer, and an out-of-process **plugin system** (Rust, Go, Python). Projects can be saved
-**encrypted at rest** (Argon2id + XChaCha20-Poly1305), and the app can **update itself** from signed
-releases (minisign-verified).
+**encrypted at rest** (Argon2id + XChaCha20-Poly1305).
 
 It is important to clarify that this tool was developed almost entirely using AI-assisted coding; it is being released as open source with the intention that any contributions—whether for modifying, improving, or enhancing its utility, security, or overall development—will be welcomed.
 
