@@ -17,8 +17,11 @@ Naturally, one should expect the initial versions to be unpolished, broken, and 
 
 ## Donations
 Donations will be accepted through various channels:
+
 USDT (Trc20): TLhvyFwPZ8x8Rj5UaRSzwEtiQEKR5U4ZXb
+
 Bitcoin (bep20): 0x352F33e6457bddB433683F24eC294e2d9b3F5eE2
+
 PayPal: @Luchop1
 
 For other types of donations, you can reach out to rustsuite1337@gmail.com.
