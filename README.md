@@ -6,10 +6,22 @@ a repeater/fuzzer, and an out-of-process **plugin system** (Rust, Go, Python). P
 **encrypted at rest** (Argon2id + XChaCha20-Poly1305), and the app can **update itself** from signed
 releases (minisign-verified).
 
+It is important to clarify that this tool was developed almost entirely using AI-assisted coding; it is being released as open source with the intention that any contributions—whether for modifying, improving, or enhancing its utility, security, or overall development—will be welcomed.
+
+Naturally, one should expect the initial versions to be unpolished, broken, and full of bugs, vulnerabilities, and usability issues. The long-term goal is to continue refining the tool, ultimately creating a truly compelling alternative.
+
 > ⚠️ **Authorized use only.** RustSuite is intended for security testing of systems you own or are
 > explicitly authorized to assess (pentests, CTFs, research, defensive work). You are solely
 > responsible for how you use it. The software is provided **without warranty**; the authors are not
 > liable for misuse or for any damage caused by its use.
+
+## Donations
+Donations will be accepted through various channels:
+USDT (Trc20): TLhvyFwPZ8x8Rj5UaRSzwEtiQEKR5U4ZXb
+Bitcoin (bep20): 0x352F33e6457bddB433683F24eC294e2d9b3F5eE2
+PayPal: @Luchop1
+
+For other types of donations, you can reach out to rustsuite1337@gmail.com.
 
 ## Build & run
 
