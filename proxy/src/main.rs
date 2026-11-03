@@ -15,6 +15,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 const DEFAULT_PROXY_HOST: &str = "127.0.0.1";
 const DEFAULT_PROXY_PORT: u16 = 8080;
 const PROJECT_EXTENSION: &str = "rsproject";
+const CONFIG_EXTENSION: &str = "rsconfig";
 const DROP_RESPONSE: &[u8] = b"HTTP/1.1 403 Request Dropped\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 /// A user-defined secret pattern added on top of the built-in ones (Settings → Detection).
@@ -53,6 +54,9 @@ struct Settings {
 	webhook_base: String,
 	// --- detection ---
 	custom_secret_rules: Vec<SecretRule>,
+	// --- browser --- (optional path to a Chromium-family browser; empty = auto-detect)
+	#[serde(default)]
+	browser_path: String,
 	// --- hotkeys --- (overrides keyed by HotkeyAction::id(); missing actions use their default)
 	#[serde(default)]
 	hotkeys: BTreeMap<String, Hotkey>,
@@ -80,6 +84,7 @@ impl Default for Settings {
 			cwe_url: "https://cwe.mitre.org".to_owned(),
 			webhook_base: "https://webhook.site".to_owned(),
 			custom_secret_rules: Vec::new(),
+			browser_path: String::new(),
 			hotkeys: BTreeMap::new(),
 		}
 	}
@@ -1588,6 +1593,9 @@ struct ProjectFile {
 	scope_view: ScopeView,
 	#[serde(default)]
 	colors: ColorSettings,
+	/// Per-request manual color highlights, keyed by traffic index (stable across save/load).
+	#[serde(default)]
+	manual_colors: BTreeMap<usize, [u8; 3]>,
 	#[serde(default)]
 	spider: SpiderSettings,
 	#[serde(default)]
@@ -1634,6 +1642,39 @@ struct ProjectFile {
 	#[serde(default)]
 	settings: Settings,
 	/// Optional modules enabled for this project. `None` (older projects) means "all enabled".
+	#[serde(default)]
+	enabled_modules: Option<Vec<AppTab>>,
+}
+
+/// A portable bundle of just the *configuration* — no captured traffic, issues, repeater tabs or
+/// other per-target data. Saved and loaded independently of projects so a preferred setup (limits,
+/// endpoints, hotkeys, colors, columns, alerts, match-&-replace, enabled modules…) can be reused
+/// across projects. Stored as plain JSON under the app's `configs` directory.
+#[derive(Clone, Serialize, Deserialize)]
+struct ConfigBundle {
+	version: u32,
+	#[serde(default)]
+	server: String,
+	#[serde(default)]
+	port: u16,
+	#[serde(default)]
+	history_layout: HistoryLayout,
+	#[serde(default)]
+	scope_view: ScopeView,
+	#[serde(default)]
+	settings: Settings,
+	#[serde(default = "default_history_columns")]
+	history_columns: Vec<ColumnSetting>,
+	#[serde(default)]
+	colors: ColorSettings,
+	#[serde(default)]
+	spider: SpiderSettings,
+	#[serde(default)]
+	alert_settings: AlertSettings,
+	#[serde(default)]
+	match_replace_rules: Vec<MatchReplaceRule>,
+	#[serde(default)]
+	saved_searches: Vec<SavedSearch>,
 	#[serde(default)]
 	enabled_modules: Option<Vec<AppTab>>,
 }
@@ -2092,6 +2133,13 @@ enum HistoryColumn {
 	Time,
 	ListenerPort,
 	Note,
+}
+
+/// Sort direction for the History table when a column header has been clicked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SortDir {
+	Asc,
+	Desc,
 }
 
 impl HistoryColumn {
@@ -3690,6 +3738,20 @@ fn highlight_fill(color: [u8; 3], alpha: u8) -> egui::Color32 {
 	egui::Color32::from_rgba_unmultiplied(color[0], color[1], color[2], alpha)
 }
 
+/// Named colors offered by the right-click "Assign color" menu for highlighting a single request.
+/// All are light enough to read black text, so they work as swatch buttons in the menu.
+const HIGHLIGHT_SWATCHES: [(&str, [u8; 3]); 9] = [
+	("Red", [0xE5, 0x73, 0x73]),
+	("Orange", [0xFF, 0xB0, 0x74]),
+	("Yellow", [0xF2, 0xE0, 0x6A]),
+	("Green", [0x9C, 0xCC, 0x65]),
+	("Cyan", [0x4D, 0xD0, 0xE1]),
+	("Blue", [0x64, 0xB5, 0xF6]),
+	("Pink", [0xF4, 0x8F, 0xB1]),
+	("Magenta", [0xBA, 0x68, 0xC8]),
+	("Gray", [0xBD, 0xBD, 0xBD]),
+];
+
 fn dashed_rect(rect: egui::Rect, stroke: egui::Stroke, zoom: f32) -> Vec<egui::Shape> {
 	let points = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom(), rect.left_top()];
 	egui::Shape::dashed_line(&points, stroke, 5.0 * zoom.max(0.5), 3.0 * zoom.max(0.5))
@@ -3734,6 +3796,8 @@ enum RequestAction {
 	RegisterIssue(usize),
 	SendToFuzzer(usize),
 	SendToPlugin { plugin_id: u64, action: String, index: usize },
+	/// Highlight a single request with `color` (or clear it with `None`); shows in History & Scope.
+	AssignColor { index: usize, color: Option<[u8; 3]> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -5046,10 +5110,53 @@ fn add_discovered_to_sites(sites: &mut BTreeMap<String, SiteMapNode>, resources:
 	}
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 enum HistoryLayout {
 	TwoColumns,
+	#[default]
 	Stacked,
+}
+
+/// Sections (left-hand tabs) of the Global Configuration hub window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GlobalConfigSection {
+	Proxy,
+	General,
+	Hotkeys,
+	Modules,
+	Colors,
+	MatchReplace,
+	Alerts,
+	Spider,
+	SaveLoad,
+}
+
+impl GlobalConfigSection {
+	const ALL: [GlobalConfigSection; 9] = [
+		GlobalConfigSection::Proxy,
+		GlobalConfigSection::General,
+		GlobalConfigSection::Hotkeys,
+		GlobalConfigSection::Modules,
+		GlobalConfigSection::Colors,
+		GlobalConfigSection::MatchReplace,
+		GlobalConfigSection::Alerts,
+		GlobalConfigSection::Spider,
+		GlobalConfigSection::SaveLoad,
+	];
+
+	fn title(self) -> &'static str {
+		match self {
+			GlobalConfigSection::Proxy => "Proxy server",
+			GlobalConfigSection::General => "General settings",
+			GlobalConfigSection::Hotkeys => "Hotkeys",
+			GlobalConfigSection::Modules => "Modules",
+			GlobalConfigSection::Colors => "Colors",
+			GlobalConfigSection::MatchReplace => "Match & Replace",
+			GlobalConfigSection::Alerts => "Alerts",
+			GlobalConfigSection::Spider => "Spider",
+			GlobalConfigSection::SaveLoad => "Save / Load config",
+		}
+	}
 }
 
 /// Filter for a plugin's activity log view.
@@ -5113,6 +5220,8 @@ struct App {
 	history_seen: (usize, u64, bool),
 	history_row_height: f32,
 	history_line_height: f32,
+	/// Active History-table sort (column + direction); `None` keeps the default newest-first order.
+	history_sort: Option<(HistoryColumn, SortDir)>,
 	alert_settings: AlertSettings,
 	alerts: Vec<ScopeAlert>,
 	dismissed_alerts: BTreeSet<String>,
@@ -5161,6 +5270,9 @@ struct App {
 	color_generation: u64,
 	request_colors: Vec<Option<[u8; 3]>>,
 	request_colors_key: Option<(u64, u64)>,
+	/// Per-request manual color overrides (right-click → Assign color), keyed by traffic index.
+	/// A manual color always wins over the rule-based coloring and shows in History and Scope.
+	manual_colors: BTreeMap<usize, [u8; 3]>,
 	scope_analysis: Option<ScopeAnalysis>,
 	plugin_manager: plugins::PluginManager,
 	plugins_processed: usize,
@@ -5177,6 +5289,17 @@ struct App {
 	settings_shared: Arc<std::sync::RwLock<Settings>>,
 	settings_open: bool,
 	settings_pushed: Option<Settings>,
+	// Global Configuration hub (one window, every config section as a tab).
+	global_config_open: bool,
+	global_config_section: GlobalConfigSection,
+	// Status of the last "open proxied browser" launch.
+	browser_message: Option<Result<String, String>>,
+	// Save/load of configuration-only bundles (independent of projects).
+	config_dialog_open: bool,
+	config_name_input: String,
+	config_names: Vec<String>,
+	config_selected: Option<String>,
+	config_message: Option<Result<String, String>>,
 	hotkeys_open: bool,
 	hotkey_capture: Option<HotkeyAction>,
 	custom_secret_rules: Vec<(String, regex::Regex)>,
@@ -5512,6 +5635,7 @@ impl App {
 				history_seen: (0, 0, false),
 				history_row_height: 21.0,
 				history_line_height: 16.0,
+				history_sort: None,
 				alert_settings: AlertSettings::default(),
 				alerts: Vec::new(),
 				dismissed_alerts: BTreeSet::new(),
@@ -5560,6 +5684,7 @@ impl App {
 			color_generation: 0,
 			request_colors: Vec::new(),
 			request_colors_key: None,
+			manual_colors: BTreeMap::new(),
 			scope_analysis: None,
 			plugin_manager: plugins::PluginManager::new(env!("CARGO_PKG_VERSION"), active_bridge),
 			plugins_processed: 0,
@@ -5576,6 +5701,14 @@ impl App {
 			settings_shared,
 			settings_open: false,
 			settings_pushed: None,
+			global_config_open: false,
+			global_config_section: GlobalConfigSection::Proxy,
+			browser_message: None,
+			config_dialog_open: false,
+			config_name_input: String::new(),
+			config_names: Vec::new(),
+			config_selected: None,
+			config_message: None,
 			hotkeys_open: false,
 			hotkey_capture: None,
 			custom_secret_rules: Vec::new(),
@@ -5726,6 +5859,7 @@ impl App {
 			history_columns: self.history_columns.clone(),
 			scope_view: self.scope_view,
 			colors: self.colors.clone(),
+			manual_colors: self.manual_colors.clone(),
 			spider: self.spider.clone(),
 			websockets: self.websocket_sessions.clone(),
 			alert_settings: self.alert_settings.clone(),
@@ -5793,6 +5927,7 @@ impl App {
 		self.scope_view = project.scope_view;
 		self.color_regexes = project.colors.compile().unwrap_or_else(|_| vec![None; project.colors.rules.len()]);
 		self.colors = project.colors;
+		self.manual_colors = project.manual_colors;
 		self.color_generation += 1;
 		self.spider = project.spider;
 		WS_SESSION_IDS.fetch_max(project.websockets.iter().map(|session| session.id + 1).max().unwrap_or(1), Ordering::SeqCst);
@@ -6426,6 +6561,443 @@ impl App {
 		}
 	}
 
+	/// Collects the current configuration (no traffic / per-target data) into a portable bundle.
+	fn config_snapshot(&self) -> ConfigBundle {
+		ConfigBundle {
+			version: 1,
+			server: self.server_input.clone(),
+			port: self.port_input.parse().unwrap_or(DEFAULT_PROXY_PORT),
+			history_layout: self.history_layout,
+			scope_view: self.scope_view,
+			settings: self.settings.clone(),
+			history_columns: self.history_columns.clone(),
+			colors: self.colors.clone(),
+			spider: self.spider.clone(),
+			alert_settings: self.alert_settings.clone(),
+			match_replace_rules: self.match_replace.read().map(|rules| rules.clone()).unwrap_or_default(),
+			saved_searches: self.saved_searches.clone(),
+			enabled_modules: Some(self.enabled_modules.clone()),
+		}
+	}
+
+	/// Applies a loaded configuration bundle to the running app, leaving captured traffic and other
+	/// per-target data untouched. Recompiles color regexes and re-pushes settings to the worker.
+	fn apply_config(&mut self, bundle: ConfigBundle) {
+		if !bundle.server.trim().is_empty() { self.server_input = bundle.server; }
+		if bundle.port != 0 { self.port_input = bundle.port.to_string(); }
+		self.history_layout = bundle.history_layout;
+		self.scope_view = bundle.scope_view;
+		self.history_columns = normalize_history_columns(bundle.history_columns);
+		self.color_regexes = bundle.colors.compile().unwrap_or_else(|_| vec![None; bundle.colors.rules.len()]);
+		self.colors = bundle.colors;
+		self.color_generation += 1;
+		self.spider = bundle.spider;
+		self.alert_settings = bundle.alert_settings;
+		self.alerts_key = None;
+		if let Ok(mut rules) = self.match_replace.write() { *rules = bundle.match_replace_rules; }
+		self.saved_searches = bundle.saved_searches;
+		if let Some(modules) = bundle.enabled_modules { self.enabled_modules = modules; }
+		self.settings = bundle.settings;
+		// Force sync_settings to re-publish to the shared lock and recompile custom secret rules.
+		self.settings_pushed = None;
+	}
+
+	fn open_config_dialog(&mut self) {
+		self.config_names = list_config_names().unwrap_or_default();
+		if self.config_name_input.trim().is_empty() {
+			self.config_name_input = self.project_name_input.clone();
+		}
+		self.config_message = None;
+		self.config_dialog_open = true;
+	}
+
+	fn save_config(&mut self, name: &str) {
+		match config_file_path(name).and_then(|path| write_config(&path, &self.config_snapshot()).map(|()| path)) {
+			Ok(_) => {
+				self.config_names = list_config_names().unwrap_or_default();
+				self.config_selected = normalize_config_name(name).ok().map(|file| file.trim_end_matches(&format!(".{CONFIG_EXTENSION}")).to_owned());
+				self.config_message = Some(Ok(format!("Saved configuration \"{}\".", name.trim())));
+			}
+			Err(error) => self.config_message = Some(Err(error)),
+		}
+	}
+
+	fn load_config(&mut self, name: &str) {
+		match config_file_path(name).and_then(|path| read_config(&path.to_string_lossy())) {
+			Ok(bundle) => {
+				self.apply_config(bundle);
+				self.config_message = Some(Ok(format!("Loaded configuration \"{name}\".")));
+			}
+			Err(error) => self.config_message = Some(Err(error)),
+		}
+	}
+
+	fn delete_config(&mut self, name: &str) {
+		match config_file_path(name) {
+			Ok(path) => {
+				if let Err(error) = std::fs::remove_file(&path) {
+					self.config_message = Some(Err(format!("Could not delete configuration: {error}")));
+				} else {
+					self.config_names = list_config_names().unwrap_or_default();
+					if self.config_selected.as_deref() == Some(name) { self.config_selected = None; }
+					self.config_message = Some(Ok(format!("Deleted configuration \"{name}\".")));
+				}
+			}
+			Err(error) => self.config_message = Some(Err(error)),
+		}
+	}
+
+	/// The save/load-configuration panel body, reused by the standalone Configurations dialog and the
+	/// Global Configuration hub. Performs the save/load/delete actions directly.
+	fn config_panel_ui(&mut self, ui: &mut egui::Ui) {
+		let mut save: Option<String> = None;
+		let mut load: Option<String> = None;
+		let mut delete: Option<String> = None;
+		ui.label("Save and reuse your setup (limits, endpoints, hotkeys, colors, columns, alerts, Match & Replace, enabled modules) across projects. Captured traffic is never included.");
+		ui.separator();
+
+		ui.strong("Save current configuration");
+		ui.add_space(4.0);
+		ui.horizontal(|ui| {
+			ui.label(format!("Name (.{CONFIG_EXTENSION}):"));
+			let field = ui.add(egui::TextEdit::singleline(&mut self.config_name_input).desired_width(200.0).hint_text("my-setup"));
+			let submitted = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+			if (ui.button("Save").clicked() || submitted) && !self.config_name_input.trim().is_empty() {
+				save = Some(self.config_name_input.clone());
+			}
+		});
+		ui.separator();
+
+		ui.strong("Load a saved configuration");
+		ui.add_space(4.0);
+		if self.config_names.is_empty() {
+			ui.weak("No saved configurations yet.");
+		} else {
+			egui::ScrollArea::vertical().id_salt("config_list_scroll").max_height(180.0).show(ui, |ui| {
+				for name in self.config_names.clone() {
+					let selected = self.config_selected.as_deref() == Some(name.as_str());
+					if ui.selectable_label(selected, &name).clicked() { self.config_selected = Some(name.clone()); }
+				}
+			});
+			ui.add_space(6.0);
+			ui.horizontal(|ui| {
+				let has_selection = self.config_selected.is_some();
+				if ui.add_enabled(has_selection, egui::Button::new("Load selected")).clicked() { load = self.config_selected.clone(); }
+				if ui.add_enabled(has_selection, egui::Button::new("Delete selected")).clicked() { delete = self.config_selected.clone(); }
+			});
+		}
+		if let Some(message) = &self.config_message {
+			ui.separator();
+			match message {
+				Ok(text) => ui.colored_label(egui::Color32::from_rgb(0x4c, 0xaf, 0x50), text),
+				Err(error) => ui.colored_label(ui.visuals().error_fg_color, error),
+			};
+		}
+		ui.separator();
+
+		ui.strong("Reset");
+		ui.add_space(4.0);
+		ui.weak("Restores the General settings (limits, timeouts, endpoints, detection rules) to their defaults.");
+		ui.add_space(6.0);
+		if ui.button("Reset settings to defaults").clicked() { self.settings = Settings::default(); }
+
+		if let Some(name) = save { self.save_config(&name); }
+		if let Some(name) = load { self.load_config(&name); }
+		if let Some(name) = delete { self.delete_config(&name); }
+	}
+
+	fn show_config_dialog(&mut self, ctx: &egui::Context) {
+		if !self.config_dialog_open { return; }
+		let mut close = false;
+		egui::Window::new("Configurations")
+			.id(egui::Id::new("config_dialog"))
+			.order(egui::Order::Foreground)
+			.pivot(egui::Align2::CENTER_TOP)
+			.default_pos(ctx.screen_rect().center_top() + egui::vec2(0.0, 60.0))
+			.collapsible(false)
+			.resizable(false)
+			.show(ctx, |ui| {
+				self.config_panel_ui(ui);
+				ui.separator();
+				if ui.button("Close").clicked() { close = true; }
+			});
+		if dialog_keys(ctx).1 { close = true; }
+		if close { self.config_dialog_open = false; }
+	}
+
+	fn open_global_config(&mut self) {
+		self.config_names = list_config_names().unwrap_or_default();
+		self.config_message = None;
+		self.global_config_open = true;
+	}
+
+	/// The Global Configuration hub: one window with every configuration area as a left-hand tab.
+	fn show_global_config(&mut self, ctx: &egui::Context) {
+		if !self.global_config_open { return; }
+		self.process_hotkey_capture(ctx);
+		let mut open = self.global_config_open;
+		// Keep the window inside the screen no matter what; big sections scroll rather than overflow.
+		let screen = ctx.screen_rect();
+		let max_w = (screen.width() - 40.0).max(320.0);
+		let max_h = (screen.height() - 80.0).max(240.0);
+		egui::Window::new("Global Configuration")
+			.id(egui::Id::new("global_config"))
+			.open(&mut open)
+			.collapsible(false)
+			.resizable(true)
+			.default_width(720.0_f32.min(max_w))
+			.max_width(max_w)
+			.default_height(560.0_f32.min(max_h))
+			.max_height(max_h)
+			.show(ctx, |ui| {
+				let body_height = ui.available_height();
+				ui.horizontal_top(|ui| {
+					// Left: the section selector.
+					ui.vertical(|ui| {
+						ui.set_min_width(150.0);
+						ui.set_height(body_height);
+						for section in GlobalConfigSection::ALL {
+							ui.selectable_value(&mut self.global_config_section, section, section.title());
+						}
+					});
+					ui.separator();
+					// Right: the selected section's editor. Vertical-only scroll gives a finite content
+					// width, so long labels wrap (instead of stretching the window) and widgets stack.
+					let right_width = ui.available_width();
+					egui::ScrollArea::vertical().id_salt("global_config_body").auto_shrink([false, false]).max_height(body_height).show(ui, |ui| {
+						ui.set_max_width(right_width);
+						// Force a top-down layout so each widget is on its own line (the parent is a
+						// horizontal layout, which the scroll area would otherwise inherit).
+						ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+							ui.set_width(right_width);
+							let section = self.global_config_section;
+							let heading = match section {
+								GlobalConfigSection::Proxy => "Proxy server",
+								GlobalConfigSection::General => "General settings",
+								GlobalConfigSection::Hotkeys => "Hotkeys",
+								GlobalConfigSection::Modules => "Modules",
+								GlobalConfigSection::Colors => "Colors",
+								GlobalConfigSection::MatchReplace => "Match & Replace",
+								GlobalConfigSection::Alerts => "Scope alerts",
+								GlobalConfigSection::Spider => "Passive spider",
+								GlobalConfigSection::SaveLoad => "Save / Load config",
+							};
+							Self::config_heading(ui, heading);
+							match section {
+								GlobalConfigSection::Proxy => self.global_proxy_ui(ui),
+								GlobalConfigSection::General => self.settings_body_ui(ui, false),
+								GlobalConfigSection::Hotkeys => self.hotkeys_body_ui(ui),
+								GlobalConfigSection::Modules => self.global_modules_ui(ui),
+								GlobalConfigSection::Colors => self.global_colors_ui(ui),
+								GlobalConfigSection::MatchReplace => self.global_match_replace_ui(ui),
+								GlobalConfigSection::Alerts => self.global_alerts_ui(ui),
+								GlobalConfigSection::Spider => self.global_spider_ui(ui),
+								GlobalConfigSection::SaveLoad => self.config_panel_ui(ui),
+							}
+						});
+					});
+				});
+			});
+		if self.hotkey_capture.is_none() && dialog_keys(ctx).1 { open = false; }  // Esc closes
+		self.global_config_open = open;
+		if !open { self.hotkey_capture = None; }
+	}
+
+	/// A prominent section title for the Global Configuration panels, so each section stands out from
+	/// its body text.
+	fn config_heading(ui: &mut egui::Ui, text: &str) {
+		ui.add_space(2.0);
+		ui.label(egui::RichText::new(text).heading().strong().color(ACCENT_BLUE));
+		ui.add_space(3.0);
+		ui.separator();
+		ui.add_space(6.0);
+	}
+
+	fn global_proxy_ui(&mut self, ui: &mut egui::Ui) {
+		ui.add_space(10.0);
+		ui.label("Server");
+		ui.add(egui::TextEdit::singleline(&mut self.server_input).desired_width(260.0));
+		ui.add_space(10.0);
+		ui.label("Port");
+		ui.add(egui::TextEdit::singleline(&mut self.port_input).desired_width(120.0));
+		ui.add_space(10.0);
+		ui.label(format!("Currently listening on {}", self.listen_addr));
+		if let Some(error) = &self.configuration_error {
+			ui.add_space(4.0);
+			ui.colored_label(ui.visuals().error_fg_color, error);
+		}
+		if self.configuration_pending {
+			ui.add_space(4.0);
+			ui.label("Applying configuration…");
+		}
+		ui.add_space(10.0);
+		if ui.add_enabled(!self.configuration_pending, egui::Button::new("Apply & restart listener")).clicked() {
+			self.apply_server_port_configuration();
+		}
+		ui.add_space(10.0);
+		if ui.button("Download CA certificate").clicked() { self.certificate_message = Some(export_ca_certificate()); }
+		match &self.certificate_message {
+			Some(Ok(path)) => { ui.add_space(4.0); ui.label(format!("Saved to {path}")); }
+			Some(Err(error)) => { ui.add_space(4.0); ui.colored_label(ui.visuals().error_fg_color, error); }
+			None => {}
+		}
+	}
+
+	/// Launches an installed Chromium-family browser configured to use this proxy — the equivalent of
+	/// Burp's embedded browser. It uses an isolated, persistent profile under the app data directory
+	/// and ignores certificate errors so HTTPS interception works without importing the CA.
+	fn launch_proxied_browser(&mut self) {
+		let Some(binary) = find_browser_binary(&self.settings.browser_path) else {
+			self.browser_message = Some(Err("No Chrome/Chromium/Edge/Brave found. Set a browser path in General settings.".to_owned()));
+			return;
+		};
+		let port = self.port_input.trim();
+		if port.is_empty() || port.parse::<u16>().is_err() {
+			self.browser_message = Some(Err("Set a valid proxy port first.".to_owned()));
+			return;
+		}
+		// The browser connects to the loopback address even when the proxy listens on 0.0.0.0.
+		let host = match self.server_input.trim() { "" | "0.0.0.0" | "::" | "[::]" => "127.0.0.1", other => other };
+		let proxy = format!("http://{host}:{port}");
+		let profile = directories::ProjectDirs::from("com", "RustSuite", "RustSuite")
+			.map(|dirs| dirs.data_local_dir().join("browser-profile"));
+		if let Some(dir) = &profile { let _ = std::fs::create_dir_all(dir); }
+
+		let mut command = std::process::Command::new(&binary);
+		command
+			.arg(format!("--proxy-server={proxy}"))
+			// Send loopback targets through the proxy too (Chromium bypasses localhost by default).
+			.arg("--proxy-bypass-list=<-loopback>")
+			// Trust the MITM'd TLS so pages load without manual CA import. `--test-type` hides the
+			// "unsupported flag" warning bar that would otherwise appear.
+			.arg("--ignore-certificate-errors")
+			.arg("--test-type")
+			.arg("--no-first-run")
+			.arg("--no-default-browser-check")
+			.stdout(std::process::Stdio::null())
+			.stderr(std::process::Stdio::null());
+		if let Some(dir) = &profile { command.arg(format!("--user-data-dir={}", dir.display())); }
+		command.arg("about:blank");
+		self.browser_message = Some(match command.spawn() {
+			Ok(_) => Ok(format!("Opened {} through {proxy}", binary.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| binary.display().to_string()))),
+			Err(error) => Err(format!("Could not launch the browser: {error}")),
+		});
+		// Surface the outcome in the toolbar status line.
+		self.status = match &self.browser_message {
+			Some(Ok(text)) => text.clone(),
+			Some(Err(error)) => error.clone(),
+			None => self.status.clone(),
+		};
+	}
+
+	fn global_modules_ui(&mut self, ui: &mut egui::Ui) {
+		ui.label("Turn RustSuite's optional tools on or off. Each one is a tab across the top of the window.");
+		ui.weak("Changes apply immediately and are saved with the project.");
+		ui.add_space(12.0);
+
+		ui.label(egui::RichText::new("Always on (core tools)").strong());
+		ui.add_space(4.0);
+		for tab in [AppTab::History, AppTab::Scope, AppTab::Intercept] {
+			ui.label(format!("•  {}", tab.module_name()));
+		}
+		ui.add_space(12.0);
+
+		ui.label(egui::RichText::new("Optional tools").strong());
+		ui.add_space(6.0);
+		let blurb = |tab: AppTab| match tab {
+			AppTab::Repeater => "Resend and tweak individual requests by hand.",
+			AppTab::Fuzzer => "Automated payload-based request fuzzing.",
+			AppTab::Hooker => "Out-of-band interaction capture (webhook.site).",
+			AppTab::WebSockets => "Inspect and replay WebSocket traffic.",
+			AppTab::Codec => "Encode / decode and transform data (base64, hashes, ciphers…).",
+			AppTab::Issues => "Track and report your findings.",
+			AppTab::Miner => "Passive recon: resources, technologies and CVEs from in-scope responses.",
+			AppTab::Plugins => "Run external Rust / Go / Python extensions.",
+			_ => "",
+		};
+		let mut changed = false;
+		for tab in AppTab::OPTIONAL {
+			let mut on = self.enabled_modules.contains(&tab);
+			if ui.checkbox(&mut on, egui::RichText::new(tab.module_name()).strong()).changed() {
+				if on {
+					if !self.enabled_modules.contains(&tab) { self.enabled_modules.push(tab); }
+				} else {
+					self.enabled_modules.retain(|existing| *existing != tab);
+				}
+				changed = true;
+			}
+			ui.weak(blurb(tab));
+			ui.add_space(8.0);
+		}
+		ui.separator();
+		if ui.button("Enable all optional tools").clicked() { self.enabled_modules = AppTab::OPTIONAL.to_vec(); changed = true; }
+		ui.add_space(4.0);
+		if ui.button("Disable all optional tools").clicked() { self.enabled_modules.clear(); changed = true; }
+		if changed && !self.module_enabled(self.active_tab) { self.active_tab = AppTab::History; }
+	}
+
+	fn global_colors_ui(&mut self, ui: &mut egui::Ui) {
+		ui.label("Row highlighting in History and Scope, and the message syntax palette used in Details, Repeater, Intercept and WebSockets.");
+		ui.add_space(10.0);
+		ui.label(format!("Highlighting rules: {}", self.colors.rules.len()));
+		ui.add_space(2.0);
+		ui.label(format!("Syntax coloring: {}", if self.colors.syntax.enabled { "on" } else { "off" }));
+		ui.add_space(10.0);
+		if ui.button("Open Colors editor…").clicked() {
+			self.colors_dialog = Some(ColorsDraft { settings: self.colors.clone(), tab: ColorsTab::Highlighting, error: None });
+		}
+	}
+
+	fn global_match_replace_ui(&mut self, ui: &mut egui::Ui) {
+		ui.label("Rules that rewrite proxied requests and responses on the fly.");
+		ui.add_space(10.0);
+		let count = self.match_replace.read().map(|rules| rules.len()).unwrap_or(0);
+		ui.label(format!("Defined rules: {count}"));
+		ui.add_space(10.0);
+		if ui.button("Open Match & Replace editor…").clicked() { self.match_replace_open = true; }
+	}
+
+	fn global_alerts_ui(&mut self, ui: &mut egui::Ui) {
+		ui.label("Passive alerts raised for things seen just outside your scope. They never send requests.");
+		ui.add_space(10.0);
+		ui.checkbox(&mut self.alert_settings.new_subdomains, "New subdomains of in-scope domains");
+		ui.add_space(6.0);
+		ui.checkbox(&mut self.alert_settings.cloud_storage, "Cloud storage buckets (S3, GCS, Azure…)");
+		ui.add_space(6.0);
+		ui.checkbox(&mut self.alert_settings.related_domains, "Related domains");
+	}
+
+	fn global_spider_ui(&mut self, ui: &mut egui::Ui) {
+		ui.label("The spider reads every response that goes through the proxy and extracts links (href, src, action, CSS url(), absolute URLs and paths inside JavaScript). It never sends requests on its own.");
+		ui.add_space(10.0);
+		let previous = self.spider.clone();
+		ui.checkbox(&mut self.spider.show_discovered, "Show discovered resources in Scope");
+		ui.add_space(6.0);
+		ui.checkbox(&mut self.spider.include_external, "Include links to domains not seen in traffic");
+		ui.add_space(12.0);
+		let pending = self.discovered.keys().filter(|url| !self.requested_urls.contains(*url)).count();
+		let visible = self.visible_discovered().len();
+		egui::Grid::new("global_spider_stats").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+			ui.label("Discovered URLs"); ui.strong(self.discovered.len().to_string()); ui.end_row();
+			ui.label("Not requested yet"); ui.strong(pending.to_string()); ui.end_row();
+			ui.label("Shown in Scope"); ui.strong(visible.to_string()); ui.end_row();
+		});
+		ui.add_space(12.0);
+		let mut rescan = false;
+		let mut clear = false;
+		if ui.button("Rescan all traffic").clicked() { rescan = true; }
+		ui.add_space(4.0);
+		if ui.button("Clear discovered").clicked() { clear = true; }
+		if rescan {
+			self.discovered.clear();
+			self.requested_urls.clear();
+			self.spider_hosts.clear();
+			self.spider_processed = 0;
+		}
+		if clear { self.discovered.clear(); }
+		if clear || rescan || self.spider != previous { self.spider_generation += 1; }
+	}
+
 	fn create_repeater_tab(&mut self, traffic_index: usize) {
 		let Some(entry) = self.traffic.get(traffic_index) else { return; };
 		if entry.kind != "Request" { return; }
@@ -6755,6 +7327,9 @@ impl App {
 	}
 
 	fn compute_request_color(&self, index: usize) -> Option<[u8; 3]> {
+		// A manual highlight (right-click → Assign color) always wins, even when rule-based
+		// coloring is turned off entirely.
+		if let Some(color) = self.manual_colors.get(&index) { return Some(*color); }
 		let request = self.traffic.get(index).filter(|request| request.kind == "Request")?;
 		let (method, host, port, endpoint) = Self::request_columns(request);
 		let url = format!("{}{endpoint}", site_name(request.scheme.unwrap_or("http"), &host, port));
@@ -6849,6 +7424,14 @@ impl App {
 			}
 			RequestAction::RegisterIssue(index) => {
 				self.register_issue_for_request(index);
+			}
+			RequestAction::AssignColor { index, color } => {
+				match color {
+					Some(color) => { self.manual_colors.insert(index, color); }
+					None => { self.manual_colors.remove(&index); }
+				}
+				// Invalidate the color cache so History and Scope repaint with the new highlight.
+				self.color_generation += 1;
 			}
 			RequestAction::SendToFuzzer(index) => self.create_fuzzer_tab(index),
 			RequestAction::SendToPlugin { plugin_id, action, index } => {
@@ -7400,7 +7983,9 @@ impl App {
 		} else {
 			Vec::new()
 		};
-		let scroll = if table { egui::ScrollArea::both() } else { egui::ScrollArea::vertical() };
+		// Vertical only: the History table's horizontal scroll is an outer wrapper so the header row
+		// can stay pinned above the body (see show_history_table).
+		let scroll = egui::ScrollArea::vertical();
 		let scroll = scroll.id_salt(("history_scroll", table)).auto_shrink([false, false]);
 		if new_rows.is_empty() { return scroll; }
 		if self.selected.is_some() {
@@ -7517,6 +8102,36 @@ fn request_columns(request: &TrafficEntry) -> (String, String, u16, String) {
 		})
 	}
 
+	/// Cycles the sort for `column` on a header click: unsorted → ascending → descending → unsorted
+	/// (back to the default newest-first order). Clicking a different column starts it ascending.
+	fn toggle_history_sort(&mut self, column: HistoryColumn) {
+		self.history_sort = match self.history_sort {
+			Some((current, SortDir::Asc)) if current == column => Some((column, SortDir::Desc)),
+			Some((current, SortDir::Desc)) if current == column => None,
+			_ => Some((column, SortDir::Asc)),
+		};
+	}
+
+	/// Orders two History rows by one column. Status/Size/Listener-Port compare numerically (missing
+	/// values sort first); Time orders by capture order (the traffic index); everything else is a
+	/// case-insensitive text compare. Caller applies direction and a stable index tie-break.
+	fn history_sort_cmp(a: &(usize, HistoryRow), b: &(usize, HistoryRow), column: HistoryColumn) -> std::cmp::Ordering {
+		use std::cmp::Ordering;
+		let leading_number = |text: &str| text.trim().chars().take_while(char::is_ascii_digit).collect::<String>().parse::<i64>().ok();
+		match column {
+			HistoryColumn::Time => a.0.cmp(&b.0),
+			HistoryColumn::StatusCode | HistoryColumn::Size | HistoryColumn::ListenerPort => {
+				match (leading_number(&a.1.value(column)), leading_number(&b.1.value(column))) {
+					(Some(x), Some(y)) => x.cmp(&y),
+					(Some(_), None) => Ordering::Greater,
+					(None, Some(_)) => Ordering::Less,
+					(None, None) => Ordering::Equal,
+				}
+			}
+			other => a.1.value(other).to_lowercase().cmp(&b.1.value(other).to_lowercase()),
+		}
+	}
+
 	fn show_history_table(&mut self, ui: &mut egui::Ui, request_action: &mut Option<RequestAction>, max_height: f32) {
 		ui.heading("Requests and responses");
 		self.refresh_visible_history();
@@ -7529,14 +8144,28 @@ fn request_columns(request: &TrafficEntry) -> (String, String, u16, String) {
 		let mut widths: Vec<f32> = visible_indices.iter().map(|&i| self.history_columns[i].width.max(28.0)).collect();
 		const HANDLE: f32 = 6.0;
 		let header_h = row_h;
-		let scroll = self.history_scroll_area(true).max_height(max_height);
-		let output = scroll.show(ui, |ui| {
+		// Total width of all columns (title cell + resize handle). The outer horizontal scroll sizes
+		// its content to this so the pinned header and the scrolling body stay column-aligned.
+		let total_width: f32 = widths.iter().map(|width| width + HANDLE).sum();
+		let body_height = (max_height - header_h - 10.0).max(60.0);
+		egui::ScrollArea::horizontal().id_salt("history_h_scroll").auto_shrink([false, false]).show(ui, |ui| {
+			ui.set_min_width(total_width);
 			ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
-			// Header row with a draggable resize handle after each column title.
+			// Header row with a draggable resize handle after each column title. It lives ABOVE the
+			// body's vertical scroll, so it stays visible no matter how far you scroll the history.
 			ui.horizontal(|ui| {
 				ui.spacing_mut().item_spacing.x = 0.0;
-				for (slot, column) in columns.iter().enumerate() {
-					ui.add_sized([widths[slot], header_h], egui::Label::new(egui::RichText::new(column.title()).strong()).truncate());
+				for (slot, &column) in columns.iter().enumerate() {
+					// Clickable, sortable header: an arrow shows the active column and its direction.
+					let arrow = match self.history_sort {
+						Some((sorted, SortDir::Asc)) if sorted == column => " ▲",
+						Some((sorted, SortDir::Desc)) if sorted == column => " ▼",
+						_ => "",
+					};
+					let title = egui::RichText::new(format!("{}{arrow}", column.title())).strong();
+					let header = ui.add_sized([widths[slot], header_h], egui::Label::new(title).truncate().sense(egui::Sense::click()))
+						.on_hover_text("Click to sort by this column; click again to reverse, once more to clear");
+					if header.clicked() { self.toggle_history_sort(column); }
 					let (handle_rect, handle) = ui.allocate_exact_size(egui::vec2(HANDLE, header_h), egui::Sense::drag());
 					if handle.dragged() { widths[slot] = (widths[slot] + handle.drag_delta().x).clamp(28.0, 1200.0); }
 					if handle.hovered() || handle.dragged() { ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal); }
@@ -7545,38 +8174,54 @@ fn request_columns(request: &TrafficEntry) -> (String, String, u16, String) {
 				}
 			});
 			ui.separator();
-			let order: Vec<usize> = self.visible_history.iter().rev().copied().collect();
-			for index in order {
-				let Some(row) = Self::history_table_values(&self.traffic, index) else { continue; };
-				let selected = self.selected == Some(index);
-				ui.horizontal(|ui| {
-					ui.spacing_mut().item_spacing.x = 0.0;
-					let background = ui.painter().add(egui::Shape::Noop);
-					let mut row_rect: Option<egui::Rect> = None;
-					for (slot, &column) in columns.iter().enumerate() {
-						let width = widths[slot] + HANDLE;
-						let cell = ui.add_sized([width, row_h], egui::Label::new(row.value(column)).truncate().sense(egui::Sense::click()));
-						row_rect = Some(row_rect.map_or(cell.rect, |rect| rect.union(cell.rect)));
-						if cell.clicked() { self.selected = Some(index); }
-						Self::request_menu(&cell, index, request_action);
-					}
-					if let Some(rect) = row_rect {
-						let fill = if selected {
-							Some(ui.visuals().selection.bg_fill)
-						} else {
-							self.row_color(index).map(|color| highlight_fill(color, 60))
-						};
-						if let Some(fill) = fill {
-							ui.painter().set(background, egui::Shape::rect_filled(rect.expand2(egui::vec2(0.0, 1.0)), 2.0, fill));
+			// Only the body scrolls vertically; the outer scroll above handles horizontal movement.
+			let inner = self.history_scroll_area(true).max_height(body_height);
+			let output = inner.show(ui, |ui| {
+				ui.set_min_width(total_width);
+				ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
+				// Build the visible rows, then order them: by the clicked column (stable, with an index
+				// tie-break), or — with no sort active — newest first (reverse capture order).
+				let mut rows: Vec<(usize, HistoryRow)> = self.visible_history.iter()
+					.filter_map(|&index| Self::history_table_values(&self.traffic, index).map(|row| (index, row)))
+					.collect();
+				match self.history_sort {
+					Some((column, direction)) => rows.sort_by(|a, b| {
+						let ordering = Self::history_sort_cmp(a, b, column).then_with(|| a.0.cmp(&b.0));
+						if direction == SortDir::Desc { ordering.reverse() } else { ordering }
+					}),
+					None => rows.reverse(),
+				}
+				for (index, row) in rows {
+					let selected = self.selected == Some(index);
+					ui.horizontal(|ui| {
+						ui.spacing_mut().item_spacing.x = 0.0;
+						let background = ui.painter().add(egui::Shape::Noop);
+						let mut row_rect: Option<egui::Rect> = None;
+						for (slot, &column) in columns.iter().enumerate() {
+							let width = widths[slot] + HANDLE;
+							let cell = ui.add_sized([width, row_h], egui::Label::new(row.value(column)).truncate().sense(egui::Sense::click()));
+							row_rect = Some(row_rect.map_or(cell.rect, |rect| rect.union(cell.rect)));
+							if cell.clicked() { self.selected = Some(index); }
+							Self::request_menu(&cell, index, request_action);
 						}
-					}
-				});
-			}
+						if let Some(rect) = row_rect {
+							let fill = if selected {
+								Some(ui.visuals().selection.bg_fill)
+							} else {
+								self.row_color(index).map(|color| highlight_fill(color, 60))
+							};
+							if let Some(fill) = fill {
+								ui.painter().set(background, egui::Shape::rect_filled(rect.expand2(egui::vec2(0.0, 1.0)), 2.0, fill));
+							}
+						}
+					});
+				}
+			});
+			self.finish_history_scroll(output.state.offset.y, true);
 		});
 		for (slot, &index) in visible_indices.iter().enumerate() {
 			self.history_columns[index].width = widths[slot];
 		}
-		self.finish_history_scroll(output.state.offset.y, true);
 	}
 
 	fn build_site_map(traffic: &[TrafficEntry], visible: Option<&[bool]>) -> BTreeMap<String, SiteMapNode> {
@@ -7752,6 +8397,22 @@ fn request_columns(request: &TrafficEntry) -> (String, String, u16, String) {
 			*request_action = Some(RequestAction::SendToFuzzer(index));
 			ui.close_menu();
 		}
+		ui.separator();
+		ui.menu_button("Assign color", |ui| {
+			for (name, rgb) in HIGHLIGHT_SWATCHES {
+				let fill = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+				let label = egui::RichText::new(name).color(egui::Color32::BLACK);
+				if ui.add(egui::Button::new(label).fill(fill).min_size(egui::vec2(120.0, 0.0))).clicked() {
+					*request_action = Some(RequestAction::AssignColor { index, color: Some(rgb) });
+					ui.close_menu();
+				}
+			}
+			ui.separator();
+			if ui.button("Clear color").clicked() {
+				*request_action = Some(RequestAction::AssignColor { index, color: None });
+				ui.close_menu();
+			}
+		});
 		ui.menu_button("Send to plugin", |ui| {
 			PLUGIN_ACTION_MENU.with(|menu| {
 				let list = menu.borrow();
@@ -8398,12 +9059,21 @@ fn request_columns(request: &TrafficEntry) -> (String, String, u16, String) {
 		if !self.settings_open { return; }
 		let mut open = self.settings_open;
 		egui::Window::new("⚙ Settings").open(&mut open).resizable(true).default_width(560.0).vscroll(true).show(ctx, |ui| {
+			self.settings_body_ui(ui, true);
+		});
+		if dialog_keys(ctx).1 { open = false; }  // Esc closes
+		self.settings_open = open;
+	}
+
+	/// The operational-settings editor body (limits, timeouts, endpoints, detection rules), reused by
+	/// the standalone Settings window and the Global Configuration hub. Edits `self.settings` live.
+	/// `show_reset` draws the "Reset to defaults" button (the hub puts that in Save / Load instead).
+	fn settings_body_ui(&mut self, ui: &mut egui::Ui, show_reset: bool) {
 			let s = &mut self.settings;
-			ui.horizontal(|ui| {
+			if show_reset {
 				if ui.button("Reset to defaults").clicked() { *s = Settings::default(); }
-				ui.weak("Changes apply live and are saved with the project.");
-			});
-			ui.separator();
+				ui.separator();
+			}
 
 			egui::CollapsingHeader::new("Limits").default_open(true).show(ui, |ui| {
 				egui::Grid::new("set_limits").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
@@ -8442,7 +9112,7 @@ fn request_columns(request: &TrafficEntry) -> (String, String, u16, String) {
 				egui::Grid::new("set_endpoints").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
 					let text = |ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str| {
 						ui.label(label).on_hover_text(hint);
-						ui.add(egui::TextEdit::singleline(value).desired_width(340.0));
+						ui.add(egui::TextEdit::singleline(value).desired_width(260.0));
 						ui.end_row();
 					};
 					text(ui, "User-Agent", &mut s.user_agent, "Sent on RustSuite's own outbound requests (crt.sh, NVD, CWE, webhook.site).");
@@ -8451,6 +9121,7 @@ fn request_columns(request: &TrafficEntry) -> (String, String, u16, String) {
 					text(ui, "crt.sh base URL", &mut s.crtsh_url, "Subdomain discovery source.");
 					text(ui, "CWE (MITRE) base URL", &mut s.cwe_url, "Resolves CWE names on issues.");
 					text(ui, "webhook.site base URL", &mut s.webhook_base, "Out-of-band interaction server for the Webhooker.");
+					text(ui, "Browser binary (optional)", &mut s.browser_path, "Path to Chrome/Chromium/Edge/Brave for the \"Open proxied browser\" button. Empty = auto-detect.");
 				});
 			});
 
@@ -8459,9 +9130,9 @@ fn request_columns(request: &TrafficEntry) -> (String, String, u16, String) {
 				let mut remove: Option<usize> = None;
 				for (index, rule) in s.custom_secret_rules.iter_mut().enumerate() {
 					ui.horizontal(|ui| {
-						ui.add(egui::TextEdit::singleline(&mut rule.name).hint_text("name").desired_width(140.0));
+						ui.add(egui::TextEdit::singleline(&mut rule.name).hint_text("name").desired_width(120.0));
 						let valid = regex::Regex::new(&rule.pattern).is_ok();
-						let edit = egui::TextEdit::singleline(&mut rule.pattern).hint_text("regex pattern").desired_width(300.0)
+						let edit = egui::TextEdit::singleline(&mut rule.pattern).hint_text("regex pattern").desired_width(240.0)
 							.text_color(if valid { ui.visuals().text_color() } else { egui::Color32::from_rgb(239, 83, 80) });
 						ui.add(edit);
 						if ui.button("✕").clicked() { remove = Some(index); }
@@ -8470,16 +9141,13 @@ fn request_columns(request: &TrafficEntry) -> (String, String, u16, String) {
 				if let Some(index) = remove { s.custom_secret_rules.remove(index); }
 				if ui.button("➕ Add rule").clicked() { s.custom_secret_rules.push(SecretRule { name: "custom".to_owned(), pattern: String::new() }); }
 			});
-		});
-		if dialog_keys(ctx).1 { open = false; }  // Esc closes
-		self.settings_open = open;
 	}
 
 	/// Keyboard-shortcut configuration (Configuration → Hotkeys). Click a shortcut to rebind it; the
 	/// next key press with its modifiers becomes the binding (Esc cancels).
-	fn show_hotkeys(&mut self, ctx: &egui::Context) {
-		if !self.hotkeys_open { return; }
-		// While rebinding, the next key press (with its modifiers) becomes the shortcut.
+	/// While a hotkey rebind is in progress, the next key press (with its modifiers) becomes the
+	/// shortcut. Shared by the standalone Hotkeys window and the Global Configuration hub.
+	fn process_hotkey_capture(&mut self, ctx: &egui::Context) {
 		if let Some(action) = self.hotkey_capture {
 			let event = ctx.input(|input| input.events.iter().rev().find_map(|event| match event {
 				egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
@@ -8494,42 +9162,50 @@ fn request_columns(request: &TrafficEntry) -> (String, String, u16, String) {
 				ctx.input_mut(|input| input.events.retain(|event| !matches!(event, egui::Event::Key { .. })));
 			}
 		}
+	}
+
+	fn show_hotkeys(&mut self, ctx: &egui::Context) {
+		if !self.hotkeys_open { return; }
+		self.process_hotkey_capture(ctx);
 		let mut open = self.hotkeys_open;
 		egui::Window::new("Hotkeys").open(&mut open).resizable(true).default_width(480.0).vscroll(true).show(ctx, |ui| {
-			let s = &mut self.settings;
-			let capture = &mut self.hotkey_capture;
-			ui.horizontal(|ui| {
-				ui.weak("Click a shortcut to rebind it (Esc cancels). Saved with the project.");
-				if ui.button("Reset all").clicked() { s.hotkeys.clear(); }
-			});
-			ui.separator();
-			// Count labels to flag shortcuts shared by more than one action.
-			let mut counts: HashMap<String, usize> = HashMap::new();
-			for action in HotkeyAction::ALL {
-				let binding = s.hotkeys.get(action.id()).cloned().unwrap_or_else(|| action.default_binding());
-				*counts.entry(binding.label()).or_default() += 1;
-			}
-			egui::Grid::new("hotkeys_grid").num_columns(3).striped(true).spacing([10.0, 6.0]).show(ui, |ui| {
-				for action in HotkeyAction::ALL {
-					let binding = s.hotkeys.get(action.id()).cloned().unwrap_or_else(|| action.default_binding());
-					let capturing = *capture == Some(action);
-					let duplicate = counts.get(&binding.label()).copied().unwrap_or(0) > 1;
-					ui.horizontal(|ui| {
-						ui.label(action.label()).on_hover_text(format!("Scope: {}", action.scope()));
-						if duplicate { ui.colored_label(egui::Color32::from_rgb(0xF2, 0xC1, 0x4E), "⚠").on_hover_text("Shared with another action (fine when they're in different tabs)"); }
-					});
-					let text = if capturing { "press keys…".to_owned() } else { binding.label() };
-					let mut button = egui::Button::new(egui::RichText::new(text).monospace());
-					if capturing { button = button.fill(ACCENT_BLUE); }
-					if ui.add_sized([160.0, 22.0], button).clicked() { *capture = Some(action); }
-					if ui.button("Default").clicked() { s.hotkeys.remove(action.id()); }
-					ui.end_row();
-				}
-			});
+			self.hotkeys_body_ui(ui);
 		});
 		if self.hotkey_capture.is_none() && dialog_keys(ctx).1 { open = false; }  // Esc closes
 		self.hotkeys_open = open;
 		if !open { self.hotkey_capture = None; }
+	}
+
+	/// The hotkey table body, reused by the Hotkeys window and the Global Configuration hub.
+	fn hotkeys_body_ui(&mut self, ui: &mut egui::Ui) {
+		let s = &mut self.settings;
+		let capture = &mut self.hotkey_capture;
+		// Count labels to flag shortcuts shared by more than one action.
+		let mut counts: HashMap<String, usize> = HashMap::new();
+		for action in HotkeyAction::ALL {
+			let binding = s.hotkeys.get(action.id()).cloned().unwrap_or_else(|| action.default_binding());
+			*counts.entry(binding.label()).or_default() += 1;
+		}
+		egui::Grid::new("hotkeys_grid").num_columns(3).striped(true).spacing([10.0, 6.0]).show(ui, |ui| {
+			for action in HotkeyAction::ALL {
+				let binding = s.hotkeys.get(action.id()).cloned().unwrap_or_else(|| action.default_binding());
+				let capturing = *capture == Some(action);
+				let duplicate = counts.get(&binding.label()).copied().unwrap_or(0) > 1;
+				ui.horizontal(|ui| {
+					ui.label(action.label()).on_hover_text(format!("Scope: {}", action.scope()));
+					if duplicate { ui.colored_label(egui::Color32::from_rgb(0xF2, 0xC1, 0x4E), "⚠").on_hover_text("Shared with another action (fine when they're in different tabs)"); }
+				});
+				let text = if capturing { "press keys…".to_owned() } else { binding.label() };
+				let mut button = egui::Button::new(egui::RichText::new(text).monospace());
+				if capturing { button = button.fill(ACCENT_BLUE); }
+				if ui.add_sized([160.0, 22.0], button).clicked() { *capture = Some(action); }
+				if ui.button("Default").clicked() { s.hotkeys.remove(action.id()); }
+				ui.end_row();
+			}
+		});
+		ui.add_space(8.0);
+		ui.separator();
+		if ui.button("Reset all to defaults").clicked() { s.hotkeys.clear(); }
 	}
 
 	fn show_miner(&mut self, ctx: &egui::Context) {
@@ -9772,15 +10448,24 @@ fn request_columns(request: &TrafficEntry) -> (String, String, u16, String) {
 				}
 				ui.separator();
 			}
-			egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-				let (request, selection) = self.detail_selectable(ui, &item.detail, request_action);
-				add_menu(request, selection, MrTarget::Request, request_action);
-				if let Some(response) = Self::response_index(&self.traffic, index) {
-					ui.separator();
-					ui.strong("Response");
-					let (response, selection) = self.detail_selectable(ui, &self.traffic[response].detail, request_action);
-					add_menu(response, selection, MrTarget::Response, request_action);
-				}
+			// Request and response side by side, each in its own independently-scrollable column.
+			let response_index = Self::response_index(&self.traffic, index);
+			ui.columns(2, |cols| {
+				cols[0].strong("Request");
+				egui::ScrollArea::both().id_salt("detail_request_scroll").auto_shrink([false, false]).show(&mut cols[0], |ui| {
+					let (request, selection) = self.detail_selectable(ui, &item.detail, request_action);
+					add_menu(request, selection, MrTarget::Request, request_action);
+				});
+				cols[1].strong("Response");
+				egui::ScrollArea::both().id_salt("detail_response_scroll").auto_shrink([false, false]).show(&mut cols[1], |ui| {
+					match response_index {
+						Some(response) => {
+							let (response, selection) = self.detail_selectable(ui, &self.traffic[response].detail, request_action);
+							add_menu(response, selection, MrTarget::Response, request_action);
+						}
+						None => { ui.weak("No response yet."); }
+					}
+				});
 			});
 		} else {
 			ui.label("Select a request to view its headers, body, and response.");
@@ -12675,6 +13360,11 @@ impl eframe::App for App {
 				ui.label(format!("Listening on {}", self.listen_addr));
 				ui.separator();
 				ui.menu_button("Configuration", |ui| {
+					if ui.button("Global Configuration…").clicked() {
+						self.open_global_config();
+						ui.close_menu();
+					}
+					ui.separator();
 					if ui.add(egui::Button::new("Server Configuration").shortcut_text("Ctrl+1")).clicked() {
 						self.configuration_open = true;
 						ui.close_menu();
@@ -12698,6 +13388,10 @@ impl eframe::App for App {
 					}
 					if ui.button("Save project as…").clicked() {
 						self.save_project_as();
+						ui.close_menu();
+					}
+					if ui.button("Configurations… (save / load settings only)").clicked() {
+						self.open_config_dialog();
 						ui.close_menu();
 					}
 					if self.active_tab == AppTab::History {
@@ -12778,6 +13472,18 @@ impl eframe::App for App {
 				if ui.button("⚙ Settings").on_hover_text("Operational limits, timeouts, service endpoints and detection rules").clicked() { self.settings_open = true; }
 				ui.separator();
 				ui.label(egui::RichText::new(&self.status).color(MID_TEXT_DIM));
+				// On History, a Burp-style launcher for a browser pre-configured to use this proxy,
+				// pinned to the far right of the toolbar.
+				if self.active_tab == AppTab::History {
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						if ui.button("🌐 Open browser")
+							.on_hover_text("Launch Chrome/Chromium/Edge/Brave in a throwaway profile, routed through this proxy with HTTPS interception enabled.")
+							.clicked()
+						{
+							self.launch_proxied_browser();
+						}
+					});
+				}
 			});
 			ui.add_space(2.0);
 		});
@@ -12833,6 +13539,8 @@ impl eframe::App for App {
 		self.show_startup_dialog(ctx);
 		self.show_create_project_prompt(ctx);
 		self.show_save_project_dialog(ctx);
+		self.show_config_dialog(ctx);
+		self.show_global_config(ctx);
 		self.show_unlock_dialog(ctx);
 		self.show_close_confirm(ctx);
 		self.drain_update_events();
@@ -12938,6 +13646,14 @@ fn configure_visuals(ctx: &egui::Context) {
 	});
 }
 
+/// True for the ordinary "the other end hung up" I/O errors that happen constantly during normal
+/// browsing (a tab was closed, a keep-alive connection was dropped, the server reset the socket).
+/// These are noise rather than real proxy failures, so they are not surfaced as Error entries.
+fn is_benign_disconnect(error: &std::io::Error) -> bool {
+	use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected, UnexpectedEof};
+	matches!(error.kind(), BrokenPipe | ConnectionReset | ConnectionAborted | UnexpectedEof | NotConnected)
+}
+
 async fn handle_client(mut client: TcpStream, tx: mpsc::Sender<TrafficEntry>, intercept: InterceptContext, match_replace: std::sync::Arc<std::sync::RwLock<Vec<MatchReplaceRule>>>, active: Arc<plugins::ActiveBridge>, settings: Arc<std::sync::RwLock<Settings>>) {
 	let head_limit = settings.read().map(|s| s.http_head_limit).unwrap_or(64 * 1024);
 	let head = match read_http_head(&mut client, head_limit).await {
@@ -12952,8 +13668,10 @@ async fn handle_client(mut client: TcpStream, tx: mpsc::Sender<TrafficEntry>, in
 
 	if method.eq_ignore_ascii_case("CONNECT") {
 		if let Err(error) = handle_connect_tunnel(client, &target, tx.clone(), intercept, match_replace.clone(), active, settings).await {
-			let message = format!("HTTPS tunnel {target}: {error}");
-			let _ = tx.send(TrafficEntry { kind: "Error", summary: message.clone(), detail: format!("{}\n{error}", format_request_head(&head)), scheme: None, meta: TrafficMeta::default(), note: String::new() });
+			if !is_benign_disconnect(&error) {
+				let message = format!("HTTPS tunnel {target}: {error}");
+				let _ = tx.send(TrafficEntry { kind: "Error", summary: message.clone(), detail: format!("{}\n{error}", format_request_head(&head)), scheme: None, meta: TrafficMeta::default(), note: String::new() });
+			}
 		}
 		return;
 	}
@@ -12983,8 +13701,10 @@ async fn handle_client(mut client: TcpStream, tx: mpsc::Sender<TrafficEntry>, in
 		listener_port: client.local_addr().ok().map(|address| address.port()),
 	};
 	if let Err(error) = process_http_message(&mut client, &mut upstream, head, tx.clone(), None, intercept, match_replace, active, settings, meta).await {
-		let message = format!("{method} {target} (Host: {host}): {error}");
-		let _ = tx.send(TrafficEntry { kind: "Error", summary: message.clone(), detail: message, scheme: None, meta: TrafficMeta::default(), note: String::new() });
+		if !is_benign_disconnect(&error) {
+			let message = format!("{method} {target} (Host: {host}): {error}");
+			let _ = tx.send(TrafficEntry { kind: "Error", summary: message.clone(), detail: message, scheme: None, meta: TrafficMeta::default(), note: String::new() });
+		}
 	}
 }
 
@@ -13007,8 +13727,10 @@ async fn handle_connect_tunnel(mut client: TcpStream, target: &str, tx: mpsc::Se
 			Ok(true) => {}
 			Ok(false) => break,
 			Err(error) => {
-				let message = format!("HTTPS {host}:{port}: {error}");
-				let _ = tx.send(TrafficEntry { kind: "Error", summary: message.clone(), detail: message, scheme: None, meta: TrafficMeta::default(), note: String::new() });
+				if !is_benign_disconnect(&error) {
+					let message = format!("HTTPS {host}:{port}: {error}");
+					let _ = tx.send(TrafficEntry { kind: "Error", summary: message.clone(), detail: message, scheme: None, meta: TrafficMeta::default(), note: String::new() });
+				}
 				break;
 			}
 		}
@@ -13929,6 +14651,7 @@ fn default_project() -> ProjectFile {
 		history_columns: default_history_columns(),
 		scope_view: ScopeView::Tree,
 		colors: ColorSettings::default(),
+		manual_colors: BTreeMap::new(),
 		spider: SpiderSettings::default(),
 		websockets: Vec::new(),
 		alert_settings: AlertSettings::default(),
@@ -14095,6 +14818,110 @@ fn write_project(path: &str, project: &ProjectFile, create_new: bool, passphrase
 		std::fs::write(path, content).map_err(|error| format!("Could not save project: {error}"))?;
 	}
 	Ok(())
+}
+
+/// Directory holding configuration-only bundles (`*.rsconfig`), created on first use.
+fn config_directory() -> Result<std::path::PathBuf, String> {
+	let directories = directories::ProjectDirs::from("com", "RustSuite", "RustSuite")
+		.ok_or_else(|| "Could not locate the application data directory.".to_owned())?;
+	let directory = directories.data_local_dir().join("configs");
+	std::fs::create_dir_all(&directory).map_err(|error| format!("Could not create config directory: {error}"))?;
+	Ok(directory)
+}
+
+fn normalize_config_name(name: &str) -> Result<String, String> {
+	let name = name.trim();
+	if name.is_empty() { return Err("Enter a configuration name.".to_owned()); }
+	if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+		return Err("Enter a file name only, without folders.".to_owned());
+	}
+	let lower = name.to_ascii_lowercase();
+	let stem = if lower.ends_with(&format!(".{CONFIG_EXTENSION}")) {
+		&name[..name.len() - CONFIG_EXTENSION.len() - 1]
+	} else if name.rsplit_once('.').is_some() {
+		return Err(format!("Configuration files must use the .{CONFIG_EXTENSION} extension."));
+	} else {
+		name
+	};
+	if stem.trim().is_empty() { return Err("Enter a configuration name.".to_owned()); }
+	Ok(format!("{stem}.{CONFIG_EXTENSION}"))
+}
+
+fn config_file_path(name: &str) -> Result<std::path::PathBuf, String> {
+	Ok(config_directory()?.join(normalize_config_name(name)?))
+}
+
+fn list_config_names() -> Result<Vec<String>, String> {
+	let directory = config_directory()?;
+	let mut names = std::fs::read_dir(directory)
+		.map_err(|error| format!("Could not list configurations: {error}"))?
+		.filter_map(Result::ok)
+		.filter_map(|entry| {
+			let path = entry.path();
+			(path.is_file() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(CONFIG_EXTENSION)))
+				.then(|| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
+				.flatten()
+		})
+		.collect::<Vec<_>>();
+	names.sort_unstable_by_key(|name| name.to_ascii_lowercase());
+	Ok(names)
+}
+
+fn read_config(path: &str) -> Result<ConfigBundle, String> {
+	let raw = std::fs::read(path).map_err(|error| format!("Could not read configuration: {error}"))?;
+	let bundle: ConfigBundle = serde_json::from_slice(&raw).map_err(|error| format!("Invalid configuration file: {error}"))?;
+	if bundle.version != 1 { return Err(format!("Unsupported configuration version: {}", bundle.version)); }
+	Ok(bundle)
+}
+
+fn write_config(path: &std::path::Path, bundle: &ConfigBundle) -> Result<(), String> {
+	let json = serde_json::to_vec_pretty(bundle).map_err(|error| format!("Could not serialize configuration: {error}"))?;
+	std::fs::write(path, json).map_err(|error| format!("Could not save configuration: {error}"))
+}
+
+/// Locates a Chromium-family browser to launch for the proxied-browser feature. Honours a
+/// user-configured path first, then OS-specific install locations, then the system PATH.
+fn find_browser_binary(custom: &str) -> Option<std::path::PathBuf> {
+	let custom = custom.trim();
+	if !custom.is_empty() {
+		let path = std::path::PathBuf::from(custom);
+		return path.exists().then_some(path);
+	}
+	let absolute: &[&str] = if cfg!(target_os = "macos") {
+		&[
+			"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+			"/Applications/Chromium.app/Contents/MacOS/Chromium",
+			"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+			"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+		]
+	} else if cfg!(target_os = "windows") {
+		&[
+			r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+			r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+			r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+			r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+			r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+		]
+	} else {
+		&[]
+	};
+	for path in absolute {
+		let path = std::path::PathBuf::from(path);
+		if path.is_file() { return Some(path); }
+	}
+	let names: &[&str] = if cfg!(target_os = "windows") {
+		&["chrome.exe", "msedge.exe", "brave.exe", "chromium.exe"]
+	} else {
+		&["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser", "microsoft-edge", "chrome"]
+	};
+	let path_var = std::env::var_os("PATH")?;
+	for dir in std::env::split_paths(&path_var) {
+		for name in names {
+			let candidate = dir.join(name);
+			if candidate.is_file() { return Some(candidate); }
+		}
+	}
+	None
 }
 
 fn hooker_interaction_key(interaction: &HookerInteraction) -> String {

@@ -145,13 +145,17 @@ mod tests {
 
 	#[test]
 	fn rejects_signature_that_does_not_match_the_key() {
-		// A well-formed minisign public key and a signature for *other* data must not verify our data.
-		// (We don't ship a private key in tests; this checks the reject path and that parsing works.)
-		let bogus_key = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
-		let bogus_sig = "untrusted comment: x\nRUQf6LRCGA9i5wBz...invalid...\ntrusted comment: y\nAAAA\n";
-		// Parsing a clearly malformed signature fails -> Err (never Ok), so bad input can't install.
-		assert!(Signature::decode(bogus_sig).is_err() || PublicKey::from_base64(bogus_key).is_ok());
-		// The placeholder build is treated as "not configured" so apply/check refuse early.
-		assert!(!configured());
+		// A malformed / mismatched signature must never verify, so a bad download can't be installed.
+		let malformed = "untrusted comment: x\nRUQf6LRCGA9i5wBz...invalid...\ntrusted comment: y\nAAAA\n";
+		assert!(verify_signature(b"some update bytes", malformed).is_err());
+		// An empty / garbage signature file is rejected too.
+		assert!(verify_signature(b"data", "not a signature").is_err());
+	}
+
+	#[test]
+	fn public_key_is_valid_and_build_is_configured() {
+		// The baked-in public key must parse, and with a real repo owner + key the updater is enabled.
+		assert!(PublicKey::from_base64(MINISIGN_PUBLIC_KEY).is_ok(), "MINISIGN_PUBLIC_KEY must be a valid minisign public key");
+		assert!(configured(), "updater should be configured once REPO_OWNER and the key are set");
 	}
 }
