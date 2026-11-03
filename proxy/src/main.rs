@@ -3447,7 +3447,7 @@ fn from_binary(text: &str) -> Option<Vec<u8>> {
 }
 
 fn from_decimal(text: &str) -> Option<Vec<u8>> {
-	let values: Option<Vec<u8>> = text.split(|character: char| !character.is_ascii_digit()).filter(|token| !token.is_empty()).map(|token| token.parse().ok()).collect();
+	let values: Option<Vec<u8>> = text.split(|character: char| !character.is_ascii_digit()).filter(|token| !token.is_empty()).map(|token| token.parse::<u8>().ok()).collect();
 	values.filter(|bytes| !bytes.is_empty())
 }
 
