@@ -1,3 +1,40 @@
+//! RustSuite Proxy — an intercepting HTTP(S) proxy and web-security testing workbench (a
+//! Burp-Suite-style tool) built on `egui`/`eframe`.
+//!
+//! # How the program is laid out
+//!
+//! Everything runs in one process with two halves that talk over channels:
+//!
+//! * **The proxy worker** — a Tokio runtime on a background thread (see [`main`] and
+//!   `handle_client`). It accepts browser connections, does the HTTPS man-in-the-middle with a
+//!   locally-generated CA (`ensure_ca`, `build_tls_server_config`), relays each request/response
+//!   (`process_http_message`), and streams what it sees back to the UI as [`TrafficEntry`] values
+//!   through an `mpsc` channel.
+//! * **The UI** — the [`App`] struct (the single, large piece of application state) rendered every
+//!   frame by its [`eframe::App::update`] implementation. It owns the captured traffic, scope,
+//!   issues, repeater/fuzzer tabs, settings and every dialog's open/closed flag.
+//!
+//! Shared state the worker needs at runtime (the live [`Settings`], the Match & Replace rules, the
+//! intercept queue) lives behind `Arc<RwLock<…>>` / channels so both halves can reach it safely.
+//!
+//! # The main building blocks
+//!
+//! * [`TrafficEntry`] / `TrafficMeta` — one captured request, response, status or error line.
+//! * [`AppTab`] — the top-level tabs/modules (History, Scope, Intercept, Repeater, …); optional
+//!   ones can be toggled per project.
+//! * [`Settings`] — every operational knob (limits, timeouts, service endpoints, detection rules,
+//!   hotkeys). Edited live and persisted with the project.
+//! * [`ProjectFile`] — the on-disk project (traffic + all configuration), optionally encrypted
+//!   (see [`project_crypto`]). [`ConfigBundle`] is the configuration-only counterpart.
+//! * [`RequestAction`] — a deferred action produced by a context menu and applied after the UI pass
+//!   by `apply_request_action`, so menus don't need mutable access to everything while drawing.
+//!
+//! # Sibling modules
+//!
+//! * [`plugins`] — the out-of-process plugin system (Rust/Go/Python over newline-delimited JSON).
+//! * [`project_crypto`] — at-rest encryption of projects (Argon2id + XChaCha20-Poly1305).
+//! * [`updater`] — signed in-app self-update from GitHub Releases (minisign-verified).
+
 use chrono::TimeZone;
 
 mod plugins;
@@ -257,6 +294,8 @@ const ACCENT_BLUE: egui::Color32 = egui::Color32::from_rgb(40, 110, 215);
 const COUNTER_HIGHLIGHT: egui::Color32 = egui::Color32::from_rgb(120, 230, 170);
 
 #[derive(Clone)]
+/// One line of captured traffic streamed from the proxy worker to the UI: a request, its response,
+/// a status note, or an error. `kind` is one of "Request" / "Response" / "Status" / "Error".
 struct TrafficEntry {
 	kind:  &'static str,
 	summary: String,
